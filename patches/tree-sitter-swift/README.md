@@ -1,0 +1,30 @@
+# alex-pinkus/tree-sitter-swift, vendored
+
+| | |
+| --- | --- |
+| Source | <https://github.com/alex-pinkus/tree-sitter-swift> |
+| Version | `main` after 0.7.6, commit `c4456e1a75ec9654396105144a0ba289a0ccd473` of 27 December 2026 |
+| Licence | MIT (`LICENSE`) |
+
+`grammar.js`, `src/scanner.c` and the licence text are unchanged copies. The project does not commit
+the generated `src/parser.c`. This one, and the headers beside it, were generated from that commit
+with tree-sitter 0.25.10, the version that this repository links:
+
+```bash
+npx tree-sitter-cli@0.25.10 generate --abi 14
+```
+
+`Cargo.toml`, `build.rs` and `bindings/rust/lib.rs` are ours: they only link the archive in `lib/`
+for `wasm32-wasip2`, so that building the parser needs no C compiler for WebAssembly. Native builds,
+such as `cargo test`, compile the C sources.
+
+To build `lib/libtree_sitter_swift.a` again, with zig 0.17.1 (`pip install ziglang==0.17.1`), run in
+this folder:
+
+```bash
+for f in parser scanner; do
+  python -m ziglang cc --target=wasm32-wasi -std=c11 -O2 -g0 -fsanitize-trap=undefined \
+    -fvisibility=hidden -Isrc -c src/$f.c -o $f.o
+done
+python -m ziglang ar rcsD lib/libtree_sitter_swift.a parser.o scanner.o
+```
