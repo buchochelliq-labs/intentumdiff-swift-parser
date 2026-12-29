@@ -1,0 +1,21 @@
+[package]
+name = "tree-sitter-swift"
+version = "0.7.6+c4456e1"
+edition = "2021"
+license = "MIT"
+description = "Swift grammar for tree-sitter, vendored (see README.md)"
+publish = false
+# Patched: grammar C sources pre-compiled to lib/libtree_sitter_swift.a for wasm32-wasip2
+# (zig cc, see README.md). Native builds compile the C sources.
+build = "build.rs"
+autolib = false
+
+[lib]
+name = "tree_sitter_swift"
+path = "bindings/rust/lib.rs"
+
+[dependencies.tree-sitter-language]
+version = "0.1"
+
+[build-dependencies]
+cc = "1"

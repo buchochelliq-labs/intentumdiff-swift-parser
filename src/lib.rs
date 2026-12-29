@@ -1,13 +1,14 @@
 //! Swift parser plugin, full-parse mode.
 //!
-//! This compact parser avoids a host tree-sitter dependency. It lexes the whole
-//! source into tokens (dropping whitespace and `//` / nested `/* */` comments,
-//! keeping string literals and extended `#/.../#` regex literals intact) and groups the tokens into declarations and
-//! statements by braces, semicolons and Swift's newline statement boundaries.
-//! Every non-trivia token of the source ends up in exactly one node label, so a
-//! changed token is never silently dropped and comments/layout never surface.
+//! The grammar is alex-pinkus/tree-sitter-swift, vendored under `patches/`. `project` turns its tree
+//! into the names and the shape that the engine knows.
 
-use intentumdiff_plugin_sdk::tree::{SemanticNode, SemanticNodeBuilder};
+use intentumdiff_plugin_sdk::{
+    cst::CstNode, hash::HashOptions, ts_convert::convert_semantic_classed_with,
+};
+
+mod project;
+mod syntax;
 
 wit_bindgen::generate!({
     path: "wit/plugin.wit",
@@ -43,795 +44,95 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 
 struct SwiftParser;
 
-/// Maximum nesting of braced blocks (and string interpolations) projected as
-/// nested nodes. Deeper content is still kept, flattened into one label, so the
-/// recursion stays bounded inside the Wasm sandbox and the emitted JSON stays
-/// well under serde_json's 128-level parse limit (each block level adds a
-/// statement and a block node, i.e. four JSON levels).
-const MAX_DEPTH: usize = 20;
-
-#[derive(Debug, Clone)]
-struct Token {
-    text: String,
-    start: usize,
-    end: usize,
-    /// Whitespace or a comment separates this token from the previous one.
-    gap_before: bool,
+fn error_envelope(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
 }
 
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    is_ident_start(b) || b.is_ascii_digit()
-}
-
-fn is_operator_char(b: u8) -> bool {
-    matches!(
-        b,
-        b'/' | b'='
-            | b'-'
-            | b'+'
-            | b'!'
-            | b'*'
-            | b'%'
-            | b'<'
-            | b'>'
-            | b'&'
-            | b'|'
-            | b'^'
-            | b'~'
-            | b'?'
-            | b'.'
-    )
-}
-
-/// `=` and compound assignments (`+=`, `<<=`, ...), not comparisons.
-fn is_assignment_operator(text: &str) -> bool {
-    is_operator(text)
-        && text.ends_with('=')
-        && !matches!(text, "==" | "!=" | "<=" | ">=" | "===" | "!==")
-}
-
-fn is_operator(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(is_operator_char)
-}
-
-/// Scan a string literal starting at `p` (the opening quote) with `hashes`
-/// raw-string delimiters already consumed before it. Returns the end offset.
-fn scan_string(bytes: &[u8], p: usize, hashes: usize, depth: usize) -> usize {
-    let n = bytes.len();
-    let multiline = bytes[p..].starts_with(b"\"\"\"");
-    let mut q = p + if multiline { 3 } else { 1 };
-    let closes_at = |q: usize| -> bool {
-        let quote_len = if multiline { 3 } else { 1 };
-        bytes[q..].starts_with(if multiline { b"\"\"\"" } else { b"\"" })
-            && bytes.len() >= q + quote_len + hashes
-            && bytes[q + quote_len..q + quote_len + hashes]
-                .iter()
-                .all(|&b| b == b'#')
+fn parse_source(source: &str) -> Result<CstNode, String> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_swift::LANGUAGE.into())
+        .map_err(|_| "Failed to load swift grammar".to_string())?;
+    let mut read = |source: &str| {
+        parser
+            .parse(source, None)
+            .ok_or_else(|| "Parse failed".to_string())
     };
-    while q < n {
-        let c = bytes[q];
-        if c == b'\\' {
-            let r = q + 1 + hashes;
-            if r <= n && bytes[q + 1..r].iter().all(|&b| b == b'#') {
-                if r < n && bytes[r] == b'(' && depth < MAX_DEPTH {
-                    q = scan_interpolation(bytes, r + 1, depth + 1);
-                } else {
-                    q = (r + 1).min(n);
-                }
-                continue;
-            }
-            q += 1;
-            continue;
-        }
-        if c == b'\n' && !multiline {
-            return q;
-        }
-        if c == b'"' && closes_at(q) {
-            return q + if multiline { 3 } else { 1 } + hashes;
-        }
-        q += 1;
+    let mut tree = read(source)?;
+    // The grammar cannot read `func f() /* here */ {`.
+    let blanked = syntax::without_inline_comments(tree.root_node(), source, &["multiline_comment"]);
+    let source = blanked.as_deref().unwrap_or(source);
+    if blanked.is_some() {
+        tree = read(source)?;
     }
-    n
+    if tree.root_node().has_error() {
+        if let Some(plain) = with_single_regex_delimiters(source) {
+            tree = read(&plain)?;
+        }
+    }
+    // Labels come from the real source: what was replaced above is in no node, so it is compared.
+    Ok(project::project(tree.root_node(), source))
 }
 
-/// Scan an extended regex literal `#/.../#` (any number of `#`) whose opening
-/// `/` is at `p`, with `hashes` delimiters already consumed before it. Returns
-/// the end offset. Swift only allows `/` straight after `#` to open a regex
-/// literal, so this is unambiguous. When only whitespace follows the opening
-/// delimiter on its row, the literal is multi-line and may span rows; otherwise
-/// a newline ends an unterminated literal. A backslash escapes the next byte.
-/// The whole literal is one token, so `//` and `/* */` inside it are payload.
-fn scan_regex(bytes: &[u8], p: usize, hashes: usize) -> usize {
-    let n = bytes.len();
-    let mut q = p + 1;
-    let rest_blank = bytes[q..]
-        .iter()
-        .take_while(|&&b| b != b'\n')
-        .all(|&b| b == b' ' || b == b'\t' || b == b'\r');
-    let multiline = q < n && rest_blank && bytes[q..].contains(&b'\n');
-    while q < n {
-        match bytes[q] {
-            b'\\' if multiline || bytes.get(q + 1) != Some(&b'\n') => q += 2,
-            b'\n' if !multiline => return q,
-            b'/' if bytes.len() >= q + 1 + hashes
-                && bytes[q + 1..q + 1 + hashes].iter().all(|&b| b == b'#') =>
-            {
-                return q + 1 + hashes;
-            }
-            _ => q += 1,
+/// The grammar knows the regex `#/a/#`, but not `##/a/##`, in which `/#` may stand. The outer `#`
+/// are written as spaces, so no position changes. `None` when there is nothing to replace.
+fn with_single_regex_delimiters(source: &str) -> Option<String> {
+    let mut out = source.as_bytes().to_vec();
+    let mut at = 0;
+    while at < out.len() {
+        let run = out[at..].iter().take_while(|b| **b == b'#').count();
+        if run >= 2 && out.get(at + run) == Some(&b'/') {
+            out[at..at + run - 1].fill(b' ');
+        } else if run >= 2 && at > 0 && out[at - 1] == b'/' {
+            out[at + 1..at + run].fill(b' ');
         }
+        at += run.max(1);
     }
-    n
-}
-
-fn scan_interpolation(bytes: &[u8], mut q: usize, depth: usize) -> usize {
-    let n = bytes.len();
-    let mut parens = 1usize;
-    while q < n {
-        match bytes[q] {
-            b'(' => parens += 1,
-            b')' => {
-                parens -= 1;
-                if parens == 0 {
-                    return q + 1;
-                }
-            }
-            b'"' => {
-                q = scan_string(bytes, q, 0, depth);
-                continue;
-            }
-            b'#' => {
-                let h = bytes[q..].iter().take_while(|&&b| b == b'#').count();
-                if q + h < n && bytes[q + h] == b'"' {
-                    q = scan_string(bytes, q + h, h, depth);
-                    continue;
-                }
-                if q + h < n && bytes[q + h] == b'/' {
-                    q = scan_regex(bytes, q + h, h);
-                    continue;
-                }
-            }
-            b'\n' => return q,
-            _ => {}
-        }
-        q += 1;
-    }
-    n
-}
-
-fn lex(source: &str) -> Vec<Token> {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let mut tokens = Vec::new();
-    let mut p = 0usize;
-    let mut last_end = 0usize;
-    while p < n {
-        let b = bytes[p];
-        if b.is_ascii_whitespace() {
-            p += 1;
-            continue;
-        }
-        if b == b'/' && p + 1 < n && bytes[p + 1] == b'/' {
-            while p < n && bytes[p] != b'\n' {
-                p += 1;
-            }
-            continue;
-        }
-        if b == b'/' && p + 1 < n && bytes[p + 1] == b'*' {
-            let mut depth = 1usize;
-            p += 2;
-            while p < n && depth > 0 {
-                if bytes[p..].starts_with(b"/*") {
-                    depth += 1;
-                    p += 2;
-                } else if bytes[p..].starts_with(b"*/") {
-                    depth -= 1;
-                    p += 2;
-                } else {
-                    p += 1;
-                }
-            }
-            continue;
-        }
-        let start = p;
-        let end = if b == b'"' {
-            scan_string(bytes, p, 0, 0)
-        } else if b == b'#' {
-            let h = bytes[p..].iter().take_while(|&&c| c == b'#').count();
-            if p + h < n && bytes[p + h] == b'"' {
-                scan_string(bytes, p + h, h, 0)
-            } else if p + h < n && bytes[p + h] == b'/' {
-                scan_regex(bytes, p + h, h)
-            } else if h == 1 && p + 1 < n && is_ident_start(bytes[p + 1]) {
-                let mut q = p + 1;
-                while q < n && is_ident_continue(bytes[q]) {
-                    q += 1;
-                }
-                q
-            } else {
-                p + 1
-            }
-        } else if b == b'@' && p + 1 < n && is_ident_start(bytes[p + 1]) {
-            let mut q = p + 1;
-            while q < n && is_ident_continue(bytes[q]) {
-                q += 1;
-            }
-            q
-        } else if b == b'`' {
-            let mut q = p + 1;
-            while q < n && bytes[q] != b'`' && bytes[q] != b'\n' {
-                q += 1;
-            }
-            if q < n && bytes[q] == b'`' {
-                q + 1
-            } else {
-                q
-            }
-        } else if is_ident_start(b) {
-            let mut q = p;
-            while q < n && is_ident_continue(bytes[q]) {
-                q += 1;
-            }
-            q
-        } else if b.is_ascii_digit() {
-            let hex = bytes[p..].starts_with(b"0x") || bytes[p..].starts_with(b"0X");
-            let mut q = p;
-            while q < n {
-                let c = bytes[q];
-                let word = c.is_ascii_alphanumeric() || c == b'_';
-                let fraction = c == b'.' && q + 1 < n && bytes[q + 1].is_ascii_digit();
-                let exponent_sign = (c == b'+' || c == b'-')
-                    && q > p
-                    && if hex {
-                        matches!(bytes[q - 1], b'p' | b'P')
-                    } else {
-                        matches!(bytes[q - 1], b'e' | b'E')
-                    };
-                if !(word || fraction || exponent_sign) {
-                    break;
-                }
-                q += 1;
-            }
-            q
-        } else if is_operator_char(b) {
-            let dotted = b == b'.';
-            let mut q = p;
-            while q < n && is_operator_char(bytes[q]) && (dotted || bytes[q] != b'.' || q == p) {
-                if q > p && bytes[q] == b'/' && q + 1 < n && matches!(bytes[q + 1], b'/' | b'*') {
-                    break;
-                }
-                q += 1;
-            }
-            q
-        } else {
-            // Single punctuation character; keep multi-byte characters whole.
-            let len = source[p..].chars().next().map(char::len_utf8).unwrap_or(1);
-            p + len
-        };
-        let end = end.max(start + 1).min(n);
-        tokens.push(Token {
-            text: source.get(start..end).unwrap_or("").to_string(),
-            start,
-            end,
-            gap_before: tokens.is_empty() || start > last_end,
-        });
-        last_end = end;
-        p = end;
-    }
-    tokens
-}
-
-/// Byte offset -> (0-based row, UTF-8 byte column).
-struct LineIndex {
-    starts: Vec<usize>,
-}
-
-impl LineIndex {
-    fn new(source: &str) -> Self {
-        let mut starts = vec![0];
-        for (i, b) in source.bytes().enumerate() {
-            if b == b'\n' {
-                starts.push(i + 1);
-            }
-        }
-        LineIndex { starts }
-    }
-
-    fn position(&self, offset: usize) -> (u32, u32) {
-        let row = match self.starts.binary_search(&offset) {
-            Ok(r) => r,
-            Err(r) => r - 1,
-        };
-        (row as u32, (offset - self.starts[row]) as u32)
-    }
-}
-
-const MODIFIERS: &[&str] = &[
-    "public",
-    "private",
-    "fileprivate",
-    "internal",
-    "open",
-    "package",
-    "static",
-    "final",
-    "override",
-    "mutating",
-    "nonmutating",
-    "lazy",
-    "weak",
-    "unowned",
-    "convenience",
-    "required",
-    "dynamic",
-    "indirect",
-    "prefix",
-    "postfix",
-    "infix",
-    "nonisolated",
-    "isolated",
-    "distributed",
-    "optional",
-];
-
-const DECL_KEYWORDS: &[&str] = &[
-    "func",
-    "init",
-    "deinit",
-    "subscript",
-    "var",
-    "let",
-    "class",
-    "struct",
-    "enum",
-    "protocol",
-    "extension",
-    "actor",
-    "typealias",
-    "case",
-    "import",
-    "associatedtype",
-    "operator",
-];
-
-struct Parser<'a> {
-    toks: &'a [Token],
-    /// For each `{` token, the index of its matching `}` (or `toks.len()`).
-    matches: Vec<usize>,
-    index: LineIndex,
-}
-
-impl<'a> Parser<'a> {
-    fn new(toks: &'a [Token], source: &str) -> Self {
-        let mut matches = vec![usize::MAX; toks.len()];
-        let mut stack = Vec::new();
-        for (i, t) in toks.iter().enumerate() {
-            match t.text.as_str() {
-                "{" => stack.push(i),
-                "}" => {
-                    if let Some(open) = stack.pop() {
-                        matches[open] = i;
-                    }
-                }
-                _ => {}
-            }
-        }
-        for open in stack {
-            matches[open] = toks.len();
-        }
-        Parser {
-            toks,
-            matches,
-            index: LineIndex::new(source),
-        }
-    }
-
-    fn text(&self, i: usize) -> &str {
-        self.toks.get(i).map(|t| t.text.as_str()).unwrap_or("")
-    }
-
-    /// Skip attributes (`@x`, `@x(...)`) and declaration modifiers
-    /// (`public`, `private(set)`, `class func`, ...) starting at `k`.
-    fn prefix_end(&self, mut k: usize, end: usize) -> usize {
-        while k < end {
-            let t = self.text(k);
-            let is_attr = t.len() > 1 && t.starts_with('@');
-            let is_class_modifier =
-                t == "class" && DECL_KEYWORDS.contains(&self.text(k + 1)) && k + 1 < end;
-            if !(is_attr || MODIFIERS.contains(&t) || is_class_modifier) {
-                break;
-            }
-            k += 1;
-            if k < end && self.text(k) == "(" && !self.toks[k].gap_before {
-                let mut depth = 0usize;
-                while k < end {
-                    match self.text(k) {
-                        "(" => depth += 1,
-                        ")" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                k += 1;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-            }
-        }
-        k
-    }
-
-    fn gap_after(&self, i: usize) -> bool {
-        self.toks.get(i + 1).map(|t| t.gap_before).unwrap_or(true)
-    }
-
-    fn line_of(&self, offset: usize) -> u32 {
-        self.index.position(offset).0
-    }
-
-    /// Whether token `j` continues the statement that started at `s`
-    /// although it begins a new source line.
-    fn continues(&self, s: usize, j: usize, has_block: bool) -> bool {
-        let t = self.text(j);
-        let prev = self.text(j - 1);
-        if matches!(t, "else" | "catch" | "where") {
-            return true;
-        }
-        if t == "{" && !has_block {
-            return true;
-        }
-        // A leading binary or member operator (`.map`, `+ b`, `-> Int`).
-        if is_operator(t) && (t.starts_with('.') || self.gap_after(j)) {
-            return true;
-        }
-        // A trailing binary operator or separator (`a +`, `x =`, `a,`).
-        if prev == "," || (is_operator(prev) && (self.toks[j - 1].gap_before || prev == ".")) {
-            return true;
-        }
-        // Only attributes/modifiers so far (`@MainActor` on its own line).
-        self.prefix_end(s, j) == j
-    }
-
-    /// Parse the items in token range `[start, end)`.
-    fn items(
-        &self,
-        start: usize,
-        end: usize,
-        depth: usize,
-        parent: Option<&str>,
-        id: &str,
-        first_index: usize,
-    ) -> Vec<SemanticNode> {
-        let mut out = Vec::new();
-        let mut i = start;
-        while i < end {
-            if self.text(i) == ";" {
-                i += 1;
-                continue;
-            }
-            let child_id = format!("{}.{}", id, first_index + out.len());
-            if self.text(i) == "}" {
-                // Unbalanced closing brace: keep it rather than drop it.
-                out.push(self.leaf(&child_id, "expression_statement", "}", i, i + 1));
-                i += 1;
-                continue;
-            }
-            let s = i;
-            let mut parens = 0usize;
-            let mut blocks: Vec<(usize, usize)> = Vec::new();
-            let mut j = i;
-            while j < end {
-                let t = self.text(j);
-                if j > s {
-                    if (t == ";" && parens == 0) || t == "}" {
-                        break;
-                    }
-                    if parens == 0
-                        && self.line_of(self.toks[j].start) > self.line_of(self.toks[j - 1].end)
-                        && !self.continues(s, j, !blocks.is_empty())
-                    {
-                        break;
-                    }
-                }
-                match t {
-                    "(" | "[" => parens += 1,
-                    ")" | "]" => parens = parens.saturating_sub(1),
-                    "{" => {
-                        let close = self.matches[j].min(end);
-                        blocks.push((j, close));
-                        j = if close >= end { end } else { close + 1 };
-                        continue;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            out.push(self.statement(&child_id, s, j, &blocks, depth, parent));
-            i = j;
-        }
-        out
-    }
-
-    /// Render tokens `[s, e)` with canonical spacing; braced blocks become `{}`.
-    fn render(&self, s: usize, e: usize, blocks: &[(usize, usize)]) -> String {
-        let mut pieces: Vec<(&str, bool)> = Vec::new();
-        let mut j = s;
-        while j < e {
-            if let Some(&(_, close)) = blocks.iter().find(|(open, _)| *open == j) {
-                pieces.push(("{}", true));
-                j = close + 1;
-                continue;
-            }
-            pieces.push((self.text(j), self.toks[j].gap_before));
-            j += 1;
-        }
-        let mut out = String::new();
-        for (idx, (text, gap)) in pieces.iter().enumerate() {
-            if idx > 0 {
-                let prev = pieces[idx - 1].0;
-                let space = if matches!(prev, "(" | "[") || matches!(*text, ")" | "]" | "," | ";") {
-                    false
-                } else if matches!(*text, "{" | "}" | "{}") || matches!(prev, "{" | "}" | "{}") {
-                    true
-                } else {
-                    *gap
-                };
-                if space {
-                    out.push(' ');
-                }
-            }
-            out.push_str(text);
-        }
-        out
-    }
-
-    fn span(&self, s: usize, e: usize) -> (u32, u32, u32, u32) {
-        let last = e.max(s + 1).min(self.toks.len()) - 1;
-        let (sl, sc) = self.index.position(self.toks[s].start);
-        let (el, ec) = self.index.position(self.toks[last].end);
-        (sl, sc, el, ec)
-    }
-
-    fn leaf(&self, id: &str, node_type: &str, label: &str, s: usize, e: usize) -> SemanticNode {
-        let (sl, sc, el, ec) = self.span(s, e);
-        SemanticNodeBuilder::new(id, node_type, label, sl, sc, el, ec, "").build()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn node(
-        &self,
-        id: &str,
-        node_type: &str,
-        label: &str,
-        s: usize,
-        e: usize,
-        children: Vec<SemanticNode>,
-        parent: Option<&str>,
-    ) -> SemanticNode {
-        let (sl, sc, el, ec) = self.span(s, e);
-        let mut b =
-            SemanticNodeBuilder::new(id, node_type, label, sl, sc, el, ec, "").children(children);
-        if let Some(p) = parent {
-            b = b.parent_type(p);
-        }
-        b.build()
-    }
-
-    fn block_children(
-        &self,
-        id: &str,
-        blocks: &[(usize, usize)],
-        depth: usize,
-        parent: Option<&str>,
-        first_index: usize,
-    ) -> Vec<SemanticNode> {
-        blocks
-            .iter()
-            .enumerate()
-            .map(|(k, &(open, close))| {
-                let block_id = format!("{}.{}", id, first_index + k);
-                let close_tok = (close + 1).min(self.toks.len());
-                let items = self.block_items(open, close, depth, parent, &block_id, 0);
-                self.node(&block_id, "block", "block", open, close_tok, items, None)
-            })
-            .collect()
-    }
-
-    /// Items inside the block whose `{` is at `open` and `}` at `close`.
-    fn block_items(
-        &self,
-        open: usize,
-        close: usize,
-        depth: usize,
-        parent: Option<&str>,
-        id: &str,
-        first_index: usize,
-    ) -> Vec<SemanticNode> {
-        let inner_end = close.min(self.toks.len());
-        if open + 1 >= inner_end {
-            return Vec::new();
-        }
-        if depth + 1 >= MAX_DEPTH {
-            let label = self.render(open + 1, inner_end, &[]);
-            return vec![self.leaf(
-                &format!("{}.{}", id, first_index),
-                "expression_statement",
-                &label,
-                open + 1,
-                inner_end,
-            )];
-        }
-        self.items(open + 1, inner_end, depth + 1, parent, id, first_index)
-    }
-
-    fn statement(
-        &self,
-        id: &str,
-        s: usize,
-        e: usize,
-        blocks: &[(usize, usize)],
-        depth: usize,
-        parent: Option<&str>,
-    ) -> SemanticNode {
-        let k = self.prefix_end(s, e);
-        let kw = if k < e { self.text(k) } else { "" };
-        let close_end = blocks
-            .last()
-            .map(|&(_, c)| (c + 1).min(self.toks.len()))
-            .unwrap_or(e)
-            .max(e);
-        let header = self.render(s, e, blocks);
-        let decl_type = match kw {
-            "class" => Some("class_declaration"),
-            "struct" => Some("struct_declaration"),
-            "enum" => Some("enum_declaration"),
-            "protocol" => Some("protocol_declaration"),
-            "extension" => Some("extension_declaration"),
-            "actor" => Some("actor_declaration"),
-            _ => None,
-        };
-        if kw == "import" {
-            let mut label = self.render(k + 1, e, blocks);
-            if k > s {
-                label = format!("{} {}", self.render(s, k, &[]), label);
-            }
-            return self.leaf(id, "import_declaration", &label, s, close_end);
-        }
-        if let Some(node_type) = decl_type {
-            let name = if kw == "extension" {
-                let mut stop = k + 1;
-                while stop < e && !matches!(self.text(stop), ":" | "where" | "{") {
-                    stop += 1;
-                }
-                self.render(k + 1, stop, &[])
-            } else {
-                self.text(k + 1).to_string()
-            };
-            return self.declaration(id, node_type, &name, s, e, blocks, depth, None, Some(&name));
-        }
-        if matches!(kw, "func" | "init" | "deinit" | "subscript") {
-            let name = match kw {
-                "func" => self.text(k + 1).to_string(),
-                "init" if matches!(self.text(k + 1), "?" | "!") && !self.toks[k + 1].gap_before => {
-                    format!("init{}", self.text(k + 1))
-                }
-                _ => kw.to_string(),
-            };
-            return self.declaration(
-                id,
-                "function_declaration",
-                &name,
-                s,
-                e,
-                blocks,
-                depth,
-                parent,
-                parent,
-            );
-        }
-        let node_type = match kw {
-            "let" | "var" => "variable_declaration",
-            "typealias" => "typealias_declaration",
-            "return" => "return_statement",
-            "if" => "if_statement",
-            "guard" => "guard_statement",
-            "for" => "for_statement",
-            "while" | "repeat" => "while_statement",
-            "switch" => "switch_statement",
-            "throw" => "throw_statement",
-            "defer" => "defer_statement",
-            "do" => "do_statement",
-            _ => {
-                let range = s..e;
-                if range.clone().any(|j| is_assignment_operator(self.text(j))) {
-                    "assignment"
-                } else if range.clone().any(|j| self.text(j) == "(") {
-                    "function_call_expression"
-                } else {
-                    "expression_statement"
-                }
-            }
-        };
-        if blocks.is_empty() {
-            self.leaf(id, node_type, &header, s, e)
-        } else {
-            let children = self.block_children(id, blocks, depth, parent, 0);
-            self.node(id, node_type, &header, s, close_end, children, None)
-        }
-    }
-
-    /// A declaration node: label is the name, child 0 is the signature (all
-    /// header tokens), followed by the body items of its first block.
-    #[allow(clippy::too_many_arguments)]
-    fn declaration(
-        &self,
-        id: &str,
-        node_type: &str,
-        name: &str,
-        s: usize,
-        e: usize,
-        blocks: &[(usize, usize)],
-        depth: usize,
-        parent: Option<&str>,
-        body_parent: Option<&str>,
-    ) -> SemanticNode {
-        let close_end = blocks
-            .last()
-            .map(|&(_, c)| (c + 1).min(self.toks.len()))
-            .unwrap_or(e)
-            .max(e);
-        let sig_end = blocks.first().map(|&(open, _)| open).unwrap_or(e);
-        let mut signature = self.render(s, sig_end, &[]);
-        let mut children = Vec::new();
-        if let Some(&(open, close)) = blocks.first() {
-            let after = (close + 1).min(e);
-            if after < e {
-                // Tokens after the body (e.g. a trailing `where`) stay visible.
-                signature = format!("{} {{}} {}", signature, self.render(after, e, &blocks[1..]));
-            }
-            children.push(self.leaf(&format!("{}.0", id), "signature", &signature, s, sig_end));
-            children.extend(self.block_items(open, close, depth, body_parent, id, 1));
-            if blocks.len() > 1 {
-                let first = children.len();
-                children.extend(self.block_children(id, &blocks[1..], depth, body_parent, first));
-            }
-        } else {
-            children.push(self.leaf(&format!("{}.0", id), "signature", &signature, s, e));
-        }
-        self.node(id, node_type, name, s, close_end, children, parent)
-    }
-}
-
-fn parse_source(source: &str) -> SemanticNode {
-    let toks = lex(source);
-    let parser = Parser::new(&toks, source);
-    let children = parser.items(0, toks.len(), 0, None, "0", 0);
-    let (end_line, end_col) = parser.index.position(source.len());
-    SemanticNodeBuilder::new(
-        "0",
-        "source_file",
-        "source_file",
-        0,
-        0,
-        end_line,
-        end_col,
-        "",
-    )
-    .children(children)
-    .build()
+    (out != source.as_bytes())
+        .then(|| String::from_utf8(out).ok())
+        .flatten()
 }
 
 fn process_impl(source: &str) -> String {
-    match serde_json::to_string(&parse_source(source)) {
-        Ok(s) => s,
-        Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
+    let root = match parse_source(source) {
+        Ok(root) => root,
+        Err(error) => return error_envelope(&error),
+    };
+    let mut memo = std::collections::HashMap::new();
+    let tree = convert_semantic_classed_with(
+        &root,
+        "0",
+        None,
+        &mut memo,
+        &|_| false,
+        &|_| true,
+        &is_class_like,
+        &is_method_like,
+        &|node| node.text_or_empty().to_string(),
+        &HashOptions::IDENTITY,
+    );
+    match tree.map(|tree| serde_json::to_string(&tree)) {
+        Some(Ok(json)) => json,
+        Some(Err(error)) => error_envelope(&format!("Serialisation error: {error}")),
+        None => error_envelope("Empty semantic tree"),
     }
+}
+
+/// A member of one of these knows the name of its class.
+fn is_class_like(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "class_declaration"
+            | "struct_declaration"
+            | "enum_declaration"
+            | "protocol_declaration"
+            | "extension_declaration"
+            | "actor_declaration"
+    )
+}
+
+fn is_method_like(node_type: &str) -> bool {
+    matches!(node_type, "function_declaration")
 }
 
 impl Guest for SwiftParser {
@@ -1015,8 +316,11 @@ mod tests {
     fn issue4_closing_line_body_statement_is_retained() {
         let old = "func f() -> Int {\n  return 1 }\n";
         let new = "func f() -> Int {\n  return 2 }\n";
-        assert_eq!(find(old, "return_statement", "return 1"), [1, 2, 1, 10]);
-        assert_eq!(find(new, "return_statement", "return 2"), [1, 2, 1, 10]);
+        for (source, value) in [(old, "1"), (new, "2")] {
+            let statement = find(source, "return_statement", "return_statement");
+            assert_eq!(statement, [1, 2, 1, 10]);
+            assert_eq!(find(source, "integer_literal", value), [1, 9, 1, 10]);
+        }
         assert_eq!(find(old, "function_declaration", "f"), [0, 0, 1, 12]);
         assert_ne!(root_hash(old), root_hash(new));
     }
@@ -1045,10 +349,10 @@ mod tests {
         for (old, new) in pairs {
             assert_ne!(root_hash(old), root_hash(new), "{old:?} -> {new:?}");
         }
-        assert_eq!(
-            payload("struct S {\n  var x = 1 }\n")[3],
-            ("variable_declaration".into(), "var x = 1".into())
-        );
+        let source = "struct S {\n  var x = 1 }\n";
+        assert_eq!(find(source, "variable_declaration", "x"), [1, 2, 1, 11]);
+        assert_eq!(find(source, "value_binding_pattern", "var"), [1, 2, 1, 5]);
+        assert_eq!(find(source, "integer_literal", "1"), [1, 10, 1, 11]);
     }
 
     #[test]
@@ -1077,8 +381,8 @@ mod tests {
         }
         find(
             "func f() -> String {\n  return \"}\" }\n",
-            "return_statement",
-            "return \"}\"",
+            "string_literal",
+            "\"}\"",
         );
     }
 
@@ -1091,10 +395,8 @@ mod tests {
         assert_eq!(root_hash(old), root_hash(new));
         assert!(!process_impl(new).contains("Ordinary"));
         assert_eq!(find(new, "function_declaration", "answer"), [1, 0, 1, 40]);
-        assert_eq!(
-            find(new, "signature", "public func answer() -> Int"),
-            [1, 0, 1, 27]
-        );
+        assert_eq!(find(new, "modifiers", "public"), [1, 0, 1, 6]);
+        assert_eq!(find(new, "type_annotation", "Int"), [1, 24, 1, 27]);
     }
 
     #[test]
@@ -1136,11 +438,11 @@ mod tests {
         for (old, new) in pairs {
             assert_ne!(root_hash(old), root_hash(new), "{old:?} -> {new:?}");
         }
-        // UTF-8 byte columns: `return "cafe雪"` is 14 chars but 16 bytes.
+        // UTF-8 byte columns: `"cafe雪"` is 7 chars but 9 bytes.
         let src = "public func message() -> String { return \"cafe\u{96ea}\" }\n";
         assert_eq!(
-            find(src, "return_statement", "return \"cafe\u{96ea}\""),
-            [0, 34, 0, 50]
+            find(src, "string_literal", "\"cafe\u{96ea}\""),
+            [0, 41, 0, 50]
         );
     }
 
@@ -1151,13 +453,10 @@ mod tests {
         let old = "let regex = #/https://one.example/#\n";
         let new = "let regex = #/https://two.example/#\n";
         assert_ne!(root_hash(old), root_hash(new));
+        assert_eq!(find(old, "variable_declaration", "regex"), [0, 0, 0, 35]);
         assert_eq!(
-            find(
-                old,
-                "variable_declaration",
-                "let regex = #/https://one.example/#"
-            ),
-            [0, 0, 0, 35]
+            find(old, "regex_literal", "#/https://one.example/#"),
+            [0, 12, 0, 35]
         );
         let pairs = [
             ("let r = #/https?://x/#\n", "let r = #/https?://y/#\n"),
@@ -1179,10 +478,7 @@ mod tests {
             assert_ne!(root_hash(old), root_hash(new), "{old:?} -> {new:?}");
         }
         // A `}` inside the regex is payload, not a block close.
-        assert_eq!(
-            payload("func f() { m(#/}//a/#) }\n")[3],
-            ("function_call_expression".into(), "m(#/}//a/#)".into())
-        );
+        find("func f() { m(#/}//a/#) }\n", "regex_literal", "#/}//a/#");
     }
 
     #[test]
@@ -1235,20 +531,229 @@ mod tests {
             deep.as_str(),
         ];
         for src in inputs {
-            tree(src);
+            t::assert_valid_json(&process_impl(src), "malformed swift");
         }
-        // An unterminated single-line regex stops at the newline.
-        find(
-            "let r = #/open\nlet y = 1\n",
-            "variable_declaration",
-            "let y = 1",
-        );
-        // Unbalanced input keeps its tokens; deep nesting is flattened, not lost.
-        find("}}}\n", "expression_statement", "}");
-        let deep_changed = format!("{}x", "{".repeat(40));
+    }
+
+    /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.
+    #[test]
+    fn what_cannot_be_read_is_an_error_node_beside_the_rest() {
+        fn collect(n: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            let text = |key: &str| n[key].as_str().unwrap_or_default().to_string();
+            out.push((text("node_type"), text("label")));
+            for child in n["children"].as_array().into_iter().flatten() {
+                collect(child, out);
+            }
+        }
+        let nodes = |src: &str| {
+            let value: serde_json::Value = serde_json::from_str(&process_impl(src)).unwrap();
+            assert!(value.get("error").is_none(), "{value}");
+            let mut out = Vec::new();
+            collect(&value, &mut out);
+            out
+        };
+        let errors = |src: &str| nodes(src).iter().filter(|n| n.0 == "ERROR").count();
+        let source = "func first(a: Int) -> Int {\n    return a\n}\nclass Box: Base {\n    func middle(a: Int) -> Int { return a > 0 ? a + 1 : f(\"x \\(a.b)\") }\n}\nfunc last() {\n    [1].map { $0 * 2 }\n}\n";
+        assert_eq!(errors(source), 0);
+
+        let broken = nodes(&source.replace("a + 1", "a + ) 1"));
+        assert!(broken.iter().any(|n| n.0 == "ERROR"), "{broken:?}");
+        for name in ["first", "last"] {
+            assert!(broken.iter().any(|n| n.1 == name), "{name}: {broken:?}");
+        }
+
+        // Wherever the grammar fails, also in a part that the tree does not keep as it is.
+        for (at, _) in source.char_indices() {
+            for text in [
+                source[..at].to_string(),
+                format!("{} ) {}", &source[..at], &source[at..]),
+                format!("{} = {}", &source[..at], &source[at..]),
+            ] {
+                let mut parser = tree_sitter::Parser::new();
+                parser
+                    .set_language(&tree_sitter_swift::LANGUAGE.into())
+                    .unwrap();
+                if parser.parse(&text, None).unwrap().root_node().has_error() {
+                    assert!(errors(&text) > 0, "{text}");
+                }
+            }
+        }
+    }
+
+    // ---- A real grammar ----
+
+    fn differ(old: &str, new: &str) {
         assert_ne!(
-            root_hash(&format!("{}y", "{".repeat(40))),
-            root_hash(&deep_changed)
+            payload(old),
+            payload(new),
+            "{old:?} and {new:?} read the same"
         );
+    }
+
+    /// Each edit changes one word or operator, and the node that holds it says so.
+    #[test]
+    fn a_word_or_operator_that_changes_is_in_a_label() {
+        for (old, new) in [
+            ("let a = 1", "var a = 1"),
+            ("let a: Int = b", "let a: Int8 = b"),
+            ("let a: Int = b", "let a: Int? = b"),
+            ("let a: [Int] = b", "let a: [Int: Int] = b"),
+            ("let a: some P = b", "let a: any P = b"),
+            ("private let a = 1", "public let a = 1"),
+            ("private(set) var a = 1", "private var a = 1"),
+            ("func f(a: Int) {}", "func f(_ a: Int) {}"),
+            ("func f(a: Int) {}", "func f(a: inout Int) {}"),
+            ("func f(a: Int) {}", "func f(a: Int...) {}"),
+            ("func f(a: Int = 1) {}", "func f(a: Int = 2) {}"),
+            ("func f() {}", "func f() throws {}"),
+            ("func f() throws {}", "func f() async throws {}"),
+            ("func f() -> Int {}", "func f() -> String {}"),
+            ("func f() { return true }", "func f() { return false }"),
+            ("func f() { break }", "func f() { continue }"),
+            (
+                "static func == (a: A, b: A) {}",
+                "static func != (a: A, b: A) {}",
+            ),
+            ("class A { init() {} }", "class A { init?() {} }"),
+            ("class A { init() {} }", "class A { deinit {} }"),
+            ("let a = b?.c", "let a = b.c"),
+            ("let a = b?.c", "let a = b!.c"),
+            ("let a = b!", "let a = b"),
+            ("let a = b as? C", "let a = b as! C"),
+            ("let a = b is C", "let a = b as C"),
+            ("let a = try b()", "let a = try? b()"),
+            ("let a = try b()", "let a = b()"),
+            ("let a = await b()", "let a = b()"),
+            ("let a = b == c", "let a = b === c"),
+            ("let a = b < c", "let a = b <= c"),
+            ("let a = b..<c", "let a = b...c"),
+            ("let a = b ?? c", "let a = b + c"),
+            ("let a = b +++ c", "let a = b +-+ c"),
+            ("let a = -b", "let a = b"),
+            ("f(&a)", "f(a)"),
+            ("f(a: 1)", "f(b: 1)"),
+            ("f(a)", "f[a]"),
+            ("let a = .b", "let a = .c"),
+            ("let a = \\A.b", "let a = \\A.c"),
+            ("let a = \"x \\(b)\"", "let a = \"x \\(c)\""),
+            ("let a = #\"x \\#(b)\"#", "let a = #\"x \\#(c)\"#"),
+            ("a += 1", "a -= 1"),
+            ("if a { b() }", "guard a else { b() }"),
+            ("if let a { b() }", "if var a { b() }"),
+            ("if case .a = b { c() }", "if case .d = b { c() }"),
+            ("if a, b { c() }", "if a || b { c() }"),
+            (
+                "if #available(iOS 1, *) { c() }",
+                "if #available(iOS 2, *) { c() }",
+            ),
+            ("for a in b where c { d() }", "for a in b { d() }"),
+            ("switch a { case 1: b() }", "switch a { default: b() }"),
+            (
+                "switch a { case .b(let c): d() }",
+                "switch a { case .b(var c): d() }",
+            ),
+            (
+                "do { try a() } catch let e as B { }",
+                "do { try a() } catch let e as C { }",
+            ),
+            ("struct A {}", "class A {}"),
+            ("struct A: B {}", "struct A: C {}"),
+            ("struct A<T: B> {}", "struct A<T: C> {}"),
+            ("extension A where B == C {}", "extension A where B: C {}"),
+            ("enum A { case b, c }", "enum A { case b, d }"),
+            ("enum A { case b(Int) }", "enum A { case b(String) }"),
+            ("enum A { case b }", "enum A { indirect case b }"),
+            (
+                "protocol A { var b: Int { get } }",
+                "protocol A { var b: Int { get set } }",
+            ),
+            ("var a: Int { get { 1 } }", "var a: Int { get { 2 } }"),
+            (
+                "var a = 1 { didSet { b() } }",
+                "var a = 1 { willSet { b() } }",
+            ),
+            (
+                "let a = { [weak b] in c() }",
+                "let a = { [unowned b] in c() }",
+            ),
+            ("let a = { b in b }", "let a = { c in b }"),
+            ("import A", "import B"),
+            ("import A", "@testable import A"),
+            ("import struct A.B", "import class A.B"),
+            (
+                "@available(iOS 1, *) func f() {}",
+                "@available(iOS 2, *) func f() {}",
+            ),
+            ("#if A\nf()\n#endif", "#if B\nf()\n#endif"),
+            // The grammar alone cannot read `##/`.
+            ("let a = ##/b/##", "let a = ##/c/##"),
+            (
+                "let a = ##/b/##; let c = \"##/\"",
+                "let a = ##/b/##; let c = \" #/\"",
+            ),
+        ] {
+            differ(old, new);
+        }
+    }
+
+    /// The names that the engine looks for in a declaration with types, a parameter and a local.
+    #[test]
+    fn declarations_have_types_and_names() {
+        let p = payload("func f(with a: Int, b: String? = nil) -> [Int] {\n  let c: Int = a\n}\n");
+        for (ty, label) in [
+            ("formal_parameter", "a"),
+            ("argument_label", "with"),
+            ("optional_type", "String?"),
+            ("nil", "nil"),
+            ("type_annotation", "[Int]"),
+            ("variable_declaration", "c"),
+            ("variable_declarator", "c"),
+            ("type_annotation", "Int"),
+        ] {
+            assert!(
+                p.contains(&(ty.into(), label.into())),
+                "{ty} {label}: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_changes_no_label() {
+        for (old, new) in [
+            (
+                "let a: [Int: Int] = f(b, c)",
+                "let a: [Int:Int]  =  f(b,\n    c)",
+            ),
+            ("let a = \"\\(f(b, c))\"", "let a = \"\\(f( b,  c ))\""),
+            (
+                "func f() { a.b().c() }",
+                "func f() {\n    a\n        .b()\n        .c()\n}",
+            ),
+            // The grammar alone cannot read a comment here.
+            ("func f() -> Int { 1 }", "func f() -> Int /* é */ { 1 }"),
+        ] {
+            assert_eq!(payload(old), payload(new), "{old:?} and {new:?}");
+        }
+    }
+
+    /// The host reads 128 levels of JSON.
+    #[test]
+    fn a_deep_tree_is_cut_and_keeps_its_tokens() {
+        let nested =
+            |inner: &str| format!("let a = {}{inner}{}\n", "[".repeat(300), "]".repeat(300));
+        let out = process_impl(&nested("b"));
+        let (mut depth, mut deepest) = (0usize, 0usize);
+        for byte in out.bytes() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            deepest = deepest.max(depth);
+        }
+        // An object holds a list of objects, and its position is one more.
+        assert!(deepest * 2 <= 128, "{deepest}");
+        differ(&nested("b"), &nested("c"));
+        assert_eq!(payload(&nested("b")), payload(&nested(" /* x */ b ")));
     }
 }
