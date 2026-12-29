@@ -128,7 +128,11 @@ fn process_impl(source: &str) -> String {
         &|node| node.text_or_empty().to_string(),
         &HashOptions::IDENTITY,
     );
-    match tree.map(|tree| serde_json::to_string(&tree)) {
+    let json = tree.as_ref().map(serde_json::to_string);
+    // An instance reads one or two files and is then dropped by the host. Freeing the trees piece by
+    // piece before that costs fuel and gives nothing back.
+    std::mem::forget((root, memo, tree));
+    match json {
         Some(Ok(json)) => json,
         Some(Err(error)) => error_envelope(&format!("Serialisation error: {error}")),
         None => error_envelope("Empty semantic tree"),

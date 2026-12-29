@@ -222,7 +222,7 @@ impl Projection<'_> {
     }
 
     fn child<'t>(&self, node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-        self.children(node).into_iter().find(|c| c.kind() == kind)
+        self.syntax.child(node, kind)
     }
 
     /// Whether a token is an operator or a word that the node around it does not imply.

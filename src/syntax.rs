@@ -23,15 +23,26 @@ impl Syntax<'_> {
     }
 
     pub fn is_trivia(&self, node: Node<'_>) -> bool {
-        self.trivia.contains(&node.kind())
+        // Most nodes are tokens without a name, and asking for a kind is not free.
+        node.is_named() && self.trivia.contains(&node.kind())
     }
 
     /// All children but comments, named or not.
     pub fn children<'t>(&self, node: Node<'t>) -> Vec<Node<'t>> {
         let mut cursor = node.walk();
-        node.children(&mut cursor)
-            .filter(|child| !self.is_trivia(*child))
-            .collect()
+        let mut found = Vec::with_capacity(node.child_count());
+        found.extend(
+            node.children(&mut cursor)
+                .filter(|child| !self.is_trivia(*child)),
+        );
+        found
+    }
+
+    /// The first child of one kind.
+    pub fn child<'t>(&self, node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).find(|c| c.kind() == kind);
+        found
     }
 
     /// The tokens under `node`, comments and layout left out. Text that the grammar gives no node
