@@ -78,6 +78,12 @@ impl Syntax<'_> {
         }
         out
     }
+
+    /// The tokens of `node`, each apart from the next. For a node that is cut: this is then all that
+    /// is known of it, and `a + ++b` is not `a++ + b`.
+    pub fn apart(&self, node: Node<'_>) -> String {
+        self.tokens(node).join(" ")
+    }
 }
 
 /// Write `token` after `out`, with a space only where the reader or the language needs one.
@@ -87,7 +93,11 @@ pub fn append(out: &mut String, token: &str) {
     let spaced = |text: &str| matches!(text, "->" | "&" | "=");
     let after = out.ends_with([',', ':']) && !out.ends_with("::")
         || ["->", " &", " ="].iter().any(|end| out.ends_with(end));
-    if !out.is_empty() && (two_names || after || spaced(token)) {
+    // `a - -b` is not `a--b`.
+    let two_signs = ['+', '-']
+        .iter()
+        .any(|sign| out.ends_with(*sign) && token.starts_with(*sign));
+    if !out.is_empty() && (two_names || two_signs || after || spaced(token)) {
         out.push(' ');
     }
     out.push_str(token);

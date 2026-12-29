@@ -6,9 +6,10 @@
 | Version | `main` after 0.7.6, commit `c4456e1a75ec9654396105144a0ba289a0ccd473` of 27 December 2026 |
 | Licence | MIT (`LICENSE`) |
 
-`grammar.js`, `src/scanner.c` and the licence text are unchanged copies. The project does not commit
-the generated `src/parser.c`. This one, and the headers beside it, were generated from that commit
-with tree-sitter 0.25.10, the version that this repository links:
+`src/scanner.c` and the licence text are unchanged copies. `grammar.js` has one change, in
+`_extended_regex_literal`: the regex `#/a/#` ends at its first `/#`, not at the last one of the line.
+The project does not commit the generated `src/parser.c`. This one, and the headers beside it, were
+generated from this `grammar.js` with tree-sitter 0.25.10, the version that this repository links:
 
 ```bash
 npx tree-sitter-cli@0.25.10 generate --abi 14
