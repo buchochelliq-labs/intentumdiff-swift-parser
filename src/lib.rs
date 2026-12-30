@@ -75,16 +75,33 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
 }
 
 /// The grammar knows the regex `#/a/#`, but not `##/a/##`, in which `/#` may stand. The outer `#`
-/// are written as spaces, so no position changes. `None` when there is nothing to replace.
+/// and those inside are written as spaces, so no position changes. `None` when there is nothing to
+/// replace.
 fn with_single_regex_delimiters(source: &str) -> Option<String> {
     let mut out = source.as_bytes().to_vec();
     let mut at = 0;
     while at < out.len() {
         let run = out[at..].iter().take_while(|b| **b == b'#').count();
+        let inside = at + run + 1;
         if run >= 2 && out.get(at + run) == Some(&b'/') {
-            out[at..at + run - 1].fill(b' ');
-        } else if run >= 2 && at > 0 && out[at - 1] == b'/' {
-            out[at + 1..at + run].fill(b' ');
+            let end = [b"/".as_slice(), &b"#".repeat(run)].concat();
+            let rest = &out[inside..];
+            // Only a regex that starts with a line break has more than one line.
+            let line = match rest.first() {
+                Some(b'\r' | b'\n') => rest.len(),
+                _ => rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len()),
+            };
+            if let Some(length) = rest[..line].windows(end.len()).position(|w| w == end) {
+                let close = inside + length;
+                out[at..at + run - 1].fill(b' ');
+                out[inside..close]
+                    .iter_mut()
+                    .filter(|b| **b == b'#')
+                    .for_each(|b| *b = b' ');
+                out[close + 2..close + 1 + run].fill(b' ');
+                at = close + 1 + run;
+                continue;
+            }
         }
         at += run.max(1);
     }
@@ -111,7 +128,11 @@ fn process_impl(source: &str) -> String {
         &|node| node.text_or_empty().to_string(),
         &HashOptions::IDENTITY,
     );
-    match tree.map(|tree| serde_json::to_string(&tree)) {
+    let json = tree.as_ref().map(serde_json::to_string);
+    // An instance reads one or two files and is then dropped by the host. Freeing the trees piece by
+    // piece before that costs fuel and gives nothing back.
+    std::mem::forget((root, memo, tree));
+    match json {
         Some(Ok(json)) => json,
         Some(Err(error)) => error_envelope(&format!("Serialisation error: {error}")),
         None => error_envelope("Empty semantic tree"),
@@ -533,6 +554,31 @@ mod tests {
         for src in inputs {
             t::assert_valid_json(&process_impl(src), "malformed swift");
         }
+    }
+
+    /// What is too deep is one label. It must not run two operators together.
+    #[test]
+    fn a_cut_tree_keeps_its_operators_apart() {
+        let nested = |inner: &str| format!("let x = {}{inner}{}\n", "(".repeat(70), ")".repeat(70));
+        differ(&nested("a - -b"), &nested("a -- b"));
+        differ("for await a in b {}\n", "for a in b {}\n");
+    }
+
+    /// A regex ends at its first `/#`, and `##/…/##` at its first `/##`.
+    #[test]
+    fn two_regexes_on_a_line_are_two() {
+        differ("f(#/x/#, #/y/#)\n", "f(#/x/#, #/z/#)\n");
+        let labels = |src: &str| {
+            let of = |(kind, label): (String, String)| (kind == "regex_literal").then_some(label);
+            payload(src).into_iter().filter_map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(labels("f(#/x/#, #/y/#)\n"), ["#/x/#", "#/y/#"]);
+        assert_eq!(labels("let r = #/a/# // /#\n"), ["#/a/#"]);
+        assert_eq!(labels("let r = #/a\\/#b//c/#\n"), ["#/a\\/#b//c/#"]);
+        assert_eq!(labels("f(##/a/#b/##, ##/c/##)\n"), ["#/a/#b/#", "#/c/#"]);
+        // A body of slashes only.
+        assert_eq!(labels("f(#///#, #////#)\n"), ["#///#", "#////#"]);
+        assert_eq!(labels("let r = ##///##\n"), ["#///#"]);
     }
 
     /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.

@@ -222,7 +222,7 @@ impl Projection<'_> {
     }
 
     fn child<'t>(&self, node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-        self.children(node).into_iter().find(|c| c.kind() == kind)
+        self.syntax.child(node, kind)
     }
 
     /// Whether a token is an operator or a word that the node around it does not imply.
@@ -231,6 +231,8 @@ impl Projection<'_> {
             return NAMED_OPERATORS.contains(&node.kind());
         }
         match node.kind() {
+            // `for await a in b` is another loop. An `await` expression has a node.
+            "await" => node.parent().is_some_and(|p| p.kind() == "for_statement"),
             // `case` starts a pattern in a condition. In a `switch` it says nothing.
             "case" => node.parent().is_some_and(|p| p.kind() != "switch_entry"),
             kind => !IMPLIED.contains(&kind),
@@ -706,7 +708,7 @@ impl Projection<'_> {
             return;
         }
         if depth >= MAX_NODE_DEPTH && node.child_count() > 0 {
-            out.push(leaf(kind, self.compact(node), node));
+            out.push(leaf(kind, self.syntax.apart(node), node));
             return;
         }
         if TRANSPARENT.contains(&kind) {
