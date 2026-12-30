@@ -22714,7 +22714,7 @@ static bool ts_lex(TSLexer *lexer, TSStateId state) {
     case 173:
       ACCEPT_TOKEN(sym_comment);
       if (lookahead == '#') ADVANCE(180);
-      if (lookahead == '/') ADVANCE(173);
+      if (lookahead == '/') ADVANCE(172);
       if (lookahead == '\\') ADVANCE(179);
       if (lookahead != 0 &&
           lookahead != '\n') ADVANCE(177);

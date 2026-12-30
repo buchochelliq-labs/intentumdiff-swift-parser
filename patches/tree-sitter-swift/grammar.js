@@ -578,7 +578,7 @@ module.exports = grammar({
 
     _extended_regex_literal: ($) =>
       // Changed here: it ends at the first `/#`, and not at the last one of the line.
-      seq($._hash_symbol, /\/([^\/\\\n]|\\[^\n]|\/+[^\/#\\\n]|\/+\\[^\n])+\/+#/),
+      seq($._hash_symbol, /\/(([^\/\\\n]|\\[^\n]|\/+[^\/#\\\n]|\/+\\[^\n])+|\/)\/+#/),
 
     _multiline_regex_literal: ($) =>
       // The closing `/#` may be indented, as it is in practice.

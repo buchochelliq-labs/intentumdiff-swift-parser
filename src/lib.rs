@@ -576,6 +576,9 @@ mod tests {
         assert_eq!(labels("let r = #/a/# // /#\n"), ["#/a/#"]);
         assert_eq!(labels("let r = #/a\\/#b//c/#\n"), ["#/a\\/#b//c/#"]);
         assert_eq!(labels("f(##/a/#b/##, ##/c/##)\n"), ["#/a/#b/#", "#/c/#"]);
+        // A body of slashes only.
+        assert_eq!(labels("f(#///#, #////#)\n"), ["#///#", "#////#"]);
+        assert_eq!(labels("let r = ##///##\n"), ["#///#"]);
     }
 
     /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.
